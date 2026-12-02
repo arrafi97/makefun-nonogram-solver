@@ -1,12 +1,16 @@
-// Nonogram solver: exact line DP + loopy belief propagation + verified decimation DFS.
+// Nonogram solver: exact line DP + loopy belief propagation + greedy decimation
+// with culprit-flip restarts.
 //
 // Original implementation (MIT). The line solver is the standard exact
 // forward/backward DP over block placements (same algorithm as the kit's
 // reference solver, program/generator/subject/nonogram.mjs). Belief propagation
-// passes row/column messages with a cavity (divide-out) correction; the search
-// branches on the most-confident cell, proving cells by trial whenever the
-// unlikely value contradicts. Deterministic: every cutoff is work-based
-// (line-solve counts), never the wall clock, so two runs write identical bytes.
+// passes row/column messages with a cavity (divide-out) correction. The search
+// is greedy: repeatedly fix the most-confident cell (proving cells by trial
+// whenever the unlikely value contradicts), and on contradiction restart with
+// the most recent decision in the conflicting line flipped — learned unit
+// nogoods accumulate across restarts. Deterministic: every cutoff is
+// work-based (line-solve counts), never the wall clock, so two runs write
+// identical bytes.
 
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -293,79 +297,173 @@ function runBP(puzzle, grid, work, maxSweeps, eps, warm) {
   return { ok: true, belief, R, C, sweeps, work: work.n };
 }
 
-// ---------- BP-guided DFS with verified decimation ----------
-function dfsBP(puzzle, grid, work, budget, ctx, dirtyR, dirtyC) {
+// ---------- greedy BP decimation + culprit-flip restarts ----------
+// Find a line whose solveLine fails on the current grid. Returns {isRow, idx, cells} or null.
+function findConflictLine(puzzle, grid) {
+  const { width: W, height: H, rows, cols } = puzzle;
+  const rowBuf = new Int8Array(W), rowOut = new Int8Array(W);
+  const colBuf = new Int8Array(H), colOut = new Int8Array(H);
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) rowBuf[x] = grid[y * W + x];
+    if (!solveLine(rowBuf, rows[y], rowOut)) {
+      const cells = [];
+      for (let x = 0; x < W; x++) cells.push(y * W + x);
+      return { isRow: true, idx: y, cells };
+    }
+  }
+  for (let x = 0; x < W; x++) {
+    for (let y = 0; y < H; y++) colBuf[y] = grid[y * W + x];
+    if (!solveLine(colBuf, cols[x], colOut)) {
+      const cells = [];
+      for (let y = 0; y < H; y++) cells.push(y * W + x);
+      return { isRow: false, idx: x, cells };
+    }
+  }
+  return null;
+}
+
+// Greedy loop (lineSolve dirty-only + cached BP + verified decimation), no
+// recursion. On contradiction, flip the most recent decision in the
+// conflicting line and restart; forced cells accumulate as learned nogoods.
+// budgetMax is an absolute work count on the shared work counter.
+function solveG(puzzle, work, budgetMax) {
   const { width: W, height: H } = puzzle;
-  let dR = dirtyR, dC = dirtyC;
-  for (;;) {
-    const ls = lineSolve(puzzle, grid, budget.max - work.n, dR, dC);
-    work.n += ls.work;
-    if (work.n > budget.max) return null;
-    if (ls.status === 'contradiction') return null;
-    if (ls.status === 'solved') return grid;
-    if (!ctx.belief || ctx.age > 50) {
-      const bp = runBP(puzzle, grid, work, ctx.belief ? 3 : 8, 0.005, ctx.belief ? { R: ctx.R, C: ctx.C } : null);
-      if (!bp.ok || work.n > budget.max) return null;
-      ctx.belief = bp.belief; ctx.R = bp.R; ctx.C = bp.C; ctx.age = 0;
-    }
-    let best = -1, bestConf = -1;
-    for (let i = 0; i < grid.length; i++) {
-      if (grid[i] !== UNKNOWN) continue;
-      const conf = Math.abs(ctx.belief[i] - 0.5);
-      if (conf > bestConf) { bestConf = conf; best = i; }
-    }
-    if (best < 0) return null;
-    const likely = ctx.belief[best] >= 0.5 ? FILLED : EMPTY;
-    const unlikely = likely === FILLED ? EMPTY : FILLED;
-    const br = (best / W) | 0, bc = best % W;
-    const trial = grid.slice();
-    trial[best] = unlikely;
-    const tR = new Uint8Array(H); tR[br] = 1;
-    const tC = new Uint8Array(W); tC[bc] = 1;
-    const tr = lineSolve(puzzle, trial, budget.max - work.n, tR, tC);
-    work.n += tr.work;
-    if (work.n > budget.max) return null;
-    if (tr.status === 'contradiction') {
+  const RESTARTS = 12, BP_AGE = 5, INIT_SWEEPS = 8, REFRESH_SWEEPS = 3, FLIPS_PER_CONTRA = 1;
+  const forced = new Map(); // cell -> value (learned flips)
+  const triedFlips = new Set(); // "cell:value" already tried and found bad
+  let lastGrid = new Int8Array(W * H);
+  let badFlips = 0;
+  for (let attempt = 0; attempt < RESTARTS; attempt++) {
+    if (work.n > budgetMax) break;
+    const grid = new Int8Array(W * H);
+    const decCell = new Int32Array(W * H).fill(-1); // decision # that set this cell; -1 = propagation/forced (never flippable)
+    for (const [cell, v] of forced) grid[cell] = v;
+    let ctx = { belief: null, age: 0, R: null, C: null };
+    let decisionNo = 0, decisions = 0;
+    let dR = null, dC = null;
+    let outcome = 'dead'; // 'solved' | 'contra' | 'dead'
+    let contraLine = null;
+    let bpNoLine = 0;
+    for (;;) {
+      const ls = lineSolve(puzzle, grid, budgetMax - work.n, dR, dC);
+      work.n += ls.work;
+      if (work.n > budgetMax) break;
+      if (ls.status === 'contradiction') { outcome = 'contra'; contraLine = findConflictLine(puzzle, grid); break; }
+      if (ls.status === 'solved') { outcome = 'solved'; break; }
+      if (!ctx.belief || ctx.age > BP_AGE) {
+        const bp = runBP(puzzle, grid, work, ctx.belief ? REFRESH_SWEEPS : INIT_SWEEPS, 0.005, ctx.belief ? { R: ctx.R, C: ctx.C } : null);
+        if (work.n > budgetMax) break;
+        if (!bp.ok) {
+          // BP found a line with no valid placement: a contradiction (or a
+          // numerical underflow). Learn from it only if a line really fails.
+          const cl = findConflictLine(puzzle, grid);
+          if (cl) { outcome = 'contra'; contraLine = cl; break; }
+          if (++bpNoLine > 2) break; // numerical issue, not a real contradiction
+          ctx.age = 0; ctx.belief = null; ctx.R = null; ctx.C = null; // retry fresh next round
+          continue;
+        }
+        bpNoLine = 0;
+        ctx.belief = bp.belief; ctx.R = bp.R; ctx.C = bp.C; ctx.age = 0;
+      }
+      let best = -1, bestConf = -1;
+      for (let i = 0; i < grid.length; i++) {
+        if (grid[i] !== UNKNOWN) continue;
+        const conf = Math.abs(ctx.belief[i] - 0.5);
+        if (conf > bestConf) { bestConf = conf; best = i; }
+      }
+      if (best < 0) break;
+      const likely = ctx.belief[best] >= 0.5 ? FILLED : EMPTY;
+      const unlikely = likely === FILLED ? EMPTY : FILLED;
+      const br = (best / W) | 0, bc = best % W;
+      const trial = grid.slice();
+      trial[best] = unlikely;
+      const tR = new Uint8Array(H); tR[br] = 1;
+      const tC = new Uint8Array(W); tC[bc] = 1;
+      const tr = lineSolve(puzzle, trial, budgetMax - work.n, tR, tC);
+      work.n += tr.work;
+      if (work.n > budgetMax) break;
+      if (tr.status === 'contradiction') {
+        grid[best] = likely; // proven by the trial given the current partial assignment;
+        // it is flippable as a restart constraint: flipping it forces the search
+        // to avoid the earlier decisions that implied it.
+        decCell[best] = decisionNo++;
+        ctx.age++;
+        dR = tR; dC = tC;
+        continue;
+      }
+      if (tr.status === 'solved') { grid.set(trial); outcome = 'solved'; break; }
       grid[best] = likely;
+      decCell[best] = decisionNo++;
+      decisions++;
       ctx.age++;
       dR = tR; dC = tC;
+      if (decisions > 5000) break;
+    }
+    lastGrid = grid;
+    if (outcome === 'solved' && verify(puzzle, grid)) return { solution: grid, partial: grid };
+    if (work.n > budgetMax) break;
+    if (outcome !== 'contra') break; // dead (no contradiction to learn from)
+    // Learn: flip the most recent decision cell(s) in the conflicting line.
+    const culprits = [];
+    if (contraLine) {
+      const ds = [];
+      for (const cell of contraLine.cells) {
+        if (decCell[cell] >= 0) ds.push([decCell[cell], cell]);
+      }
+      ds.sort((a, b) => b[0] - a[0]);
+      for (const [, cell] of ds.slice(0, FLIPS_PER_CONTRA)) culprits.push([cell, grid[cell]]);
+    }
+    if (culprits.length === 0) {
+      // Contradiction not attributable to a decision in this attempt: the
+      // forced set itself is likely inconsistent. Drop the most recent flip.
+      if (forced.size === 0) break;
+      const keys = [...forced.keys()];
+      forced.delete(keys[keys.length - 1]);
+      if (++badFlips > 4) break;
       continue;
     }
-    if (tr.status === 'solved') return trial;
-    for (const v of [likely, unlikely]) {
-      const g = grid.slice();
-      g[best] = v;
-      const childCtx = { belief: ctx.belief, age: ctx.age + 1, R: ctx.R, C: ctx.C };
-      const cR = new Uint8Array(H); cR[br] = 1;
-      const cC = new Uint8Array(W); cC[bc] = 1;
-      const r = dfsBP(puzzle, g, work, budget, childCtx, cR, cC);
-      if (r) return r;
-      if (work.n > budget.max) return null;
+    let learned = 0;
+    for (const [cell, val] of culprits) {
+      const flipped = val === FILLED ? EMPTY : FILLED;
+      const key = cell + ':' + flipped;
+      if (triedFlips.has(key) || forced.has(cell)) continue;
+      forced.set(cell, flipped);
+      triedFlips.add(key);
+      learned++;
     }
-    return null;
+    if (learned === 0) { if (++badFlips > 4) break; continue; }
   }
+  return { solution: null, partial: lastGrid };
 }
 
 function solvePuzzle(puzzle, work, budgetMax) {
-  const grid = new Int8Array(puzzle.width * puzzle.height);
-  const sol = dfsBP(puzzle, grid, work, { max: budgetMax }, { belief: null, age: 0, R: null, C: null }, null, null);
-  return { solution: sol, partial: grid };
+  return solveG(puzzle, work, budgetMax);
 }
 
-// ---------- main: one global work budget, fair-shared across the set ----------
+// ---------- main: one global work budget, shared across the set ----------
+// Each puzzle gets up to its tier cap, but never less than its fair share of
+// what is left; a modest reserve (typical cost, not the cap) is held for the
+// puzzles still to come, so one expensive puzzle cannot starve a later one
+// that needs ~100k while an unsolvable one cannot eat the whole budget.
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-const GLOBAL_WORK = 350000;
+const GLOBAL_WORK = 400000;
 const work = { n: 0 };
 const ids = readdirSync(I).sort();
-for (let k = 0; k < ids.length; k++) {
-  const id = ids[k];
+const puzzles = ids.map((id) => {
   const puzzle = readPuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8'));
   const side = Math.max(puzzle.width, puzzle.height);
   const tierCap = side <= 25 ? 20000 : side <= 30 ? 20000 : side <= 50 ? 80000 : 120000;
+  const reserve = side <= 30 ? 2000 : side <= 50 ? 25000 : 40000;
+  return { id, puzzle, tierCap, reserve };
+});
+for (let k = 0; k < puzzles.length; k++) {
+  const { id, puzzle, tierCap } = puzzles[k];
   const remain = GLOBAL_WORK - work.n;
-  const fair = Math.floor(remain / (ids.length - k));
-  const cap = Math.max(500, Math.min(tierCap, fair));
+  const fair = Math.floor(remain / (puzzles.length - k));
+  let reserveLater = 0;
+  for (let j = k + 1; j < puzzles.length; j++) reserveLater += puzzles[j].reserve;
+  const cap = Math.max(500, Math.min(tierCap, Math.max(fair, remain - reserveLater)));
   const { solution, partial } = solvePuzzle(puzzle, work, work.n + cap);
   const grid = solution ?? partial;
   mkdirSync(join(O, id), { recursive: true });
